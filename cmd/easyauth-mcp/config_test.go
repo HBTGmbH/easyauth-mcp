@@ -55,3 +55,28 @@ func TestParseSettingsAllowsLocalSpecFile(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
+
+func TestCheckHTTPSHidesURL(t *testing.T) {
+	tests := []struct {
+		name string
+		url  string
+		want string
+	}{
+		{"invalid", "http://secret.example.com:bad/x", "invalid URL"},
+		{"insecure", "http://secret.example.com/x", "HTTPS is required"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkHTTPS(tc.url)
+			if err == nil {
+				t.Fatalf("expected error for %q", tc.url)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error %q lacks %q", err, tc.want)
+			}
+			if strings.Contains(err.Error(), "secret.example.com") || strings.Contains(err.Error(), "http://") {
+				t.Fatalf("error leaks URL/host: %q", err)
+			}
+		})
+	}
+}

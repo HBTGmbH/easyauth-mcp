@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -509,6 +510,50 @@ func TestCallTransportErrorHidesURL(t *testing.T) {
 	}
 	if strings.Contains(res.ErrorMessage, host) || strings.Contains(res.ErrorMessage, srvURL) {
 		t.Fatalf("ErrorMessage leaks URL/host: %q", res.ErrorMessage)
+	}
+}
+
+// errReadCloser is an io.ReadCloser whose Read always fails with a fixed error,
+// used to simulate a connection reset mid-body.
+type errReadCloser struct{ err error }
+
+func (r errReadCloser) Read([]byte) (int, error) { return 0, r.err }
+func (r errReadCloser) Close() error             { return nil }
+
+// readFailTransport returns a 200 response whose body fails to read.
+type readFailTransport struct{ err error }
+
+func (t readFailTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"application/json"}},
+		Body:       errReadCloser{err: t.err},
+	}, nil
+}
+
+func TestCallBodyReadErrorHidesAddress(t *testing.T) {
+	const sentinel = "203.0.113.7"
+	c := NewClient("http://example.test", nil)
+	c.HTTP = &http.Client{Transport: readFailTransport{err: &net.OpError{
+		Op:   "read",
+		Net:  "tcp",
+		Addr: &net.TCPAddr{IP: net.ParseIP(sentinel), Port: 8443},
+		Err:  errors.New("connection reset by peer"),
+	}}}
+	tool := spec.Tool{Method: http.MethodGet, Path: "/api/x", InputSchema: schema("opt"), ParamIn: paramIn("query", "opt")}
+
+	res := c.Call(context.Background(), &tool, nil)
+	if !res.IsError {
+		t.Fatalf("expected a body read error, got status %d body %q", res.Status, res.Body)
+	}
+	if !strings.Contains(res.ErrorMessage, "reading response") {
+		t.Errorf("error loses context: %q", res.ErrorMessage)
+	}
+	if !strings.Contains(res.ErrorMessage, "connection reset by peer") {
+		t.Errorf("error loses the reason: %q", res.ErrorMessage)
+	}
+	if strings.Contains(res.ErrorMessage, sentinel) || strings.Contains(res.ErrorMessage, "8443") {
+		t.Errorf("error leaks address: %q", res.ErrorMessage)
 	}
 }
 

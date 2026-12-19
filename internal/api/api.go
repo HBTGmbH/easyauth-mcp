@@ -21,6 +21,7 @@ import (
 
 	"github.com/HBTGmbH/easyauth-mcp/internal/auth"
 	"github.com/HBTGmbH/easyauth-mcp/internal/redirect"
+	"github.com/HBTGmbH/easyauth-mcp/internal/safeerr"
 	"github.com/HBTGmbH/easyauth-mcp/internal/spec"
 )
 
@@ -72,7 +73,11 @@ func NewClient(baseURL string, token func(context.Context) (auth.Token, error)) 
 
 func (c *Client) httpClient() *http.Client {
 	if c.HTTP != nil {
-		return c.HTTP
+		// Clone so the caller's client is not mutated: redirects must always
+		// honour the shared same-origin policy, whatever the caller supplied.
+		clone := *c.HTTP
+		clone.CheckRedirect = redirect.CheckRedirect
+		return &clone
 	}
 	return &http.Client{
 		Timeout:       defaultTimeout,
@@ -179,7 +184,7 @@ func (c *Client) buildRequestWithToken(ctx context.Context, tool *spec.Tool, arg
 	}
 	req, err := http.NewRequestWithContext(ctx, tool.Method, rawURL, reader)
 	if err != nil {
-		return nil, fmt.Errorf("building request: %w", err)
+		return nil, fmt.Errorf("building request: %w", safeerr.Cause(err))
 	}
 	if body != nil {
 		// bytes.Reader implements io.ReaderAt, but GetBody is only set by
@@ -239,7 +244,7 @@ func (c *Client) buildTarget(tool *spec.Tool, args map[string]any) (string, []by
 
 	base, err := url.Parse(c.BaseURL)
 	if err != nil {
-		return "", nil, nil, fmt.Errorf("invalid base URL: %w", err)
+		return "", nil, nil, fmt.Errorf("invalid base URL: %w", safeerr.Cause(err))
 	}
 	query := base.Query()
 	base.RawQuery = ""
@@ -339,7 +344,7 @@ func invalidPathValue(value string) bool {
 // transportErrorText returns a message without URL or host. The *url.Error
 // and *net.OpError wrappers carry the address; the shared Cause unwraps them.
 func transportErrorText(err error) string {
-	return redirect.Cause(err).Error()
+	return safeerr.Cause(err).Error()
 }
 
 func (c *Client) do(req *http.Request) Result {
@@ -352,7 +357,7 @@ func (c *Client) do(req *http.Request) Result {
 	limit := c.maxBody()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
 	if err != nil {
-		return Result{Status: resp.StatusCode, IsError: true, ErrorMessage: "reading response: " + err.Error()}
+		return Result{Status: resp.StatusCode, IsError: true, ErrorMessage: "reading response: " + transportErrorText(err)}
 	}
 
 	res := Result{Status: resp.StatusCode}

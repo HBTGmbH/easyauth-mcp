@@ -13,12 +13,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/HBTGmbH/easyauth-mcp/internal/redirect"
+	"github.com/HBTGmbH/easyauth-mcp/internal/safeerr"
 )
 
 const (
@@ -148,13 +150,24 @@ func NewAuth(base *AuthConfig) *Auth {
 	if cfg.LoginBase == "" {
 		cfg.LoginBase = DefaultLoginBase
 	}
-	if cfg.HTTP == nil {
-		cfg.HTTP = &http.Client{Timeout: 30 * time.Second}
-	}
+	cfg.HTTP = clientWithRedirectPolicy(cfg.HTTP)
 	if cfg.Sleep == nil {
 		cfg.Sleep = time.Sleep
 	}
 	return &Auth{cfg: cfg}
+}
+
+// clientWithRedirectPolicy returns the outbound redirect policy applied to
+// client without mutating the caller's value: it clones a supplied client and
+// only overrides CheckRedirect, so a caller's timeout, transport and cookie jar
+// survive while redirects can never replay token material across origins.
+func clientWithRedirectPolicy(client *http.Client) *http.Client {
+	if client == nil {
+		return &http.Client{Timeout: 30 * time.Second, CheckRedirect: redirect.CheckRedirect}
+	}
+	clone := *client
+	clone.CheckRedirect = redirect.CheckRedirect
+	return &clone
 }
 
 func (a *Auth) scope() string {
@@ -312,7 +325,6 @@ type tokenResponse struct {
 	RefreshToken string `json:"refresh_token"`
 	ExpiresIn    int    `json:"expires_in"`
 	Error        string `json:"error"`
-	ErrorDesc    string `json:"error_description"`
 }
 
 func (a *Auth) tokenFrom(t tokenResponse) Token {
@@ -357,7 +369,6 @@ type deviceCode struct {
 	ExpiresIn       int    `json:"expires_in"`
 	Interval        int    `json:"interval"`
 	Error           string `json:"error"`
-	ErrorDesc       string `json:"error_description"`
 }
 
 func (a *Auth) deviceLogin(ctx context.Context) (Token, error) {
@@ -484,14 +495,14 @@ func (a *Auth) waitForToken(ctx context.Context, dc DeviceLogin) (Token, error) 
 func (a *Auth) postForm(ctx context.Context, endpoint string, form url.Values, out any) (int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
-		return 0, err
+		return 0, safeerr.Cause(err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := a.cfg.HTTP.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("token request failed: %w", cause(err))
+		return 0, fmt.Errorf("token request failed: %w", safeerr.Cause(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -505,54 +516,48 @@ func (a *Auth) postForm(ctx context.Context, endpoint string, form url.Values, o
 	return resp.StatusCode, nil
 }
 
-// describe returns a detailed, human-readable description for stderr. It may
-// include the Entra error_description and must never be returned to callers.
+// describe renders the OAuth error code for stderr. The server-supplied
+// error_description is never parsed or logged: it can carry tenant,
+// correlation/trace or deployment data.
 func describe(tr tokenResponse) string {
-	if tr.Error == "" {
-		return "no token in response"
-	}
-	if tr.ErrorDesc != "" {
-		return tr.Error + ": " + tr.ErrorDesc
-	}
-	return tr.Error
+	return errorCode(tr.Error)
 }
 
 // describeDevice is the deviceCode counterpart of describe (stderr only).
 func describeDevice(dc *deviceCode) string {
-	if dc.Error == "" {
-		return "no device code in response"
-	}
-	if dc.ErrorDesc != "" {
-		return dc.Error + ": " + dc.ErrorDesc
-	}
-	return dc.Error
+	return errorCode(dc.Error)
 }
 
-// errorCode returns only the OAuth error code for inclusion in returned errors.
-// The description is deliberately omitted as it may contain tenant/trace data.
+// errorCode returns the OAuth error code for returned errors and stderr, but
+// only when it is a short, safe ASCII identifier; the error field is otherwise
+// server-controlled free text and is replaced by a generic message.
 func errorCode(code string) string {
 	if code == "" {
 		return "no error code in response"
 	}
+	if !safeErrorCode(code) {
+		return "unrecognized OAuth error"
+	}
 	return code
 }
 
-// cause strips transport wrappers that embed the request URL or the resolved
-// address (url.Error, net.OpError) so error messages never leak operational
-// details such as the tenant host or an IP:port.
-func cause(err error) error {
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) && urlErr.Err != nil {
-		err = urlErr.Err
+// safeErrorCode reports whether code is a plausible OAuth error code: a short
+// ASCII identifier without whitespace, URLs or control characters.
+func safeErrorCode(code string) bool {
+	if code == "" || len(code) > 64 {
+		return false
 	}
-	var opErr *net.OpError
-	if errors.As(err, &opErr) && opErr.Err != nil {
-		err = opErr.Err
+	for i := 0; i < len(code); i++ {
+		c := code[i]
+		if c >= 'a' && c <= 'z' ||
+			c >= 'A' && c <= 'Z' ||
+			c >= '0' && c <= '9' ||
+			c == '_' || c == '.' || c == '-' {
+			continue
+		}
+		return false
 	}
-	if dnsErr, ok := errors.AsType[*net.DNSError](err); ok {
-		return fmt.Errorf("network error: %s", dnsErr.Err)
-	}
-	return err
+	return true
 }
 
 // report hands the device code to the optional hook.

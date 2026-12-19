@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/HBTGmbH/easyauth-mcp/internal/safeerr"
 )
 
 // Store persists the OAuth token between runs.
@@ -30,7 +32,7 @@ func (s *FileStore) Load() (Token, error) {
 		return Token{}, nil
 	}
 	if err != nil {
-		return Token{}, fmt.Errorf("reading token store: %w", err)
+		return Token{}, fmt.Errorf("reading token store: %w", safeerr.Cause(err))
 	}
 	var tok Token
 	if err := json.Unmarshal(data, &tok); err != nil {
@@ -51,7 +53,7 @@ func (s *FileStore) Load() (Token, error) {
 func (s *FileStore) Save(tok *Token) error {
 	dir := filepath.Dir(s.Path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("creating token store directory: %w", err)
+		return fmt.Errorf("creating token store directory: %w", safeerr.Cause(err))
 	}
 	data, err := json.Marshal(tok) //nolint:gosec // G117: persisting the token is the purpose of this store
 	if err != nil {
@@ -59,7 +61,7 @@ func (s *FileStore) Save(tok *Token) error {
 	}
 	tmp, err := os.CreateTemp(dir, ".token-*.tmp")
 	if err != nil {
-		return fmt.Errorf("creating token temp file: %w", err)
+		return fmt.Errorf("creating token temp file: %w", safeerr.Cause(err))
 	}
 	tmpName := tmp.Name()
 	// Ignore cleanup errors; on success the rename already moved the file.
@@ -67,21 +69,21 @@ func (s *FileStore) Save(tok *Token) error {
 
 	if err := tmp.Chmod(0o600); err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("setting token file permissions: %w", err)
+		return fmt.Errorf("setting token file permissions: %w", safeerr.Cause(err))
 	}
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("writing token file: %w", err)
+		return fmt.Errorf("writing token file: %w", safeerr.Cause(err))
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("syncing token file: %w", err)
+		return fmt.Errorf("syncing token file: %w", safeerr.Cause(err))
 	}
 	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("closing token file: %w", err)
+		return fmt.Errorf("closing token file: %w", safeerr.Cause(err))
 	}
 	if err := os.Rename(tmpName, s.Path); err != nil {
-		return fmt.Errorf("replacing token store: %w", err)
+		return fmt.Errorf("replacing token store: %w", safeerr.Cause(err))
 	}
 	return nil
 }
@@ -89,7 +91,7 @@ func (s *FileStore) Save(tok *Token) error {
 // Delete removes the token file. A missing file is ignored.
 func (s *FileStore) Delete() error {
 	if err := os.Remove(s.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("removing token store: %w", err)
+		return fmt.Errorf("removing token store: %w", safeerr.Cause(err))
 	}
 	return nil
 }

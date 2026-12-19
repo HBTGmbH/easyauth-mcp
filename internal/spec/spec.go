@@ -11,10 +11,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/HBTGmbH/easyauth-mcp/internal/redirect"
+	"github.com/HBTGmbH/easyauth-mcp/internal/safeerr"
 
 	"github.com/getkin/kin-openapi/openapi3"
 )
@@ -71,12 +73,13 @@ var remoteSpecSizeLimit = maxRemoteSpecSize
 // ErrUnauthorized reports that the spec document itself needs authentication.
 // Callers use it to offer a sign-in instead of a generic configuration hint.
 type ErrUnauthorized struct {
-	Location string
-	Status   string
+	// Status is the canonical "code reason" text (e.g. "401 Unauthorized"),
+	// never the server-supplied reason phrase.
+	Status string
 }
 
 func (e *ErrUnauthorized) Error() string {
-	return fmt.Sprintf("fetch spec %q: unexpected status %s", e.Location, e.Status)
+	return fmt.Sprintf("fetch spec: unexpected status %s", e.Status)
 }
 
 // Filter selects which OpenAPI operations become MCP tools.
@@ -152,7 +155,7 @@ func LoadWithHeader(ctx context.Context, location string, header http.Header) ([
 func loadFile(path string) ([]byte, error) {
 	data, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
-		return nil, fmt.Errorf("read spec file %q: %w", path, err)
+		return nil, fmt.Errorf("read spec file: %w", safeerr.Cause(err))
 	}
 	return data, nil
 }
@@ -161,7 +164,7 @@ func loadRemote(ctx context.Context, location string, header http.Header) ([]byt
 	client := &http.Client{Timeout: 30 * time.Second, CheckRedirect: redirect.CheckRedirect}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, location, http.NoBody)
 	if err != nil {
-		return nil, fmt.Errorf("fetch spec %q: %w", location, err)
+		return nil, fmt.Errorf("fetch spec: %w", safeerr.Cause(err))
 	}
 	req.Header.Set("Accept", "application/json")
 	for name, values := range header {
@@ -171,26 +174,36 @@ func loadRemote(ctx context.Context, location string, header http.Header) ([]byt
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("fetch spec %q: %w", location, redirect.Cause(err))
+		return nil, fmt.Errorf("fetch spec: %w", safeerr.Cause(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-			return nil, &ErrUnauthorized{Location: location, Status: resp.Status}
+			return nil, &ErrUnauthorized{Status: statusText(resp.StatusCode)}
 		}
-		return nil, fmt.Errorf("fetch spec %q: unexpected status %s", location, resp.Status)
+		return nil, fmt.Errorf("fetch spec: unexpected status %s", statusText(resp.StatusCode))
 	}
 
 	// Read one byte past the limit to detect oversized documents.
 	data, err := io.ReadAll(io.LimitReader(resp.Body, int64(remoteSpecSizeLimit)+1))
 	if err != nil {
-		return nil, fmt.Errorf("read spec %q: %w", location, err)
+		return nil, fmt.Errorf("read spec: %w", safeerr.Cause(err))
 	}
 	if len(data) > remoteSpecSizeLimit {
-		return nil, fmt.Errorf("fetch spec %q: spec too large (limit %d bytes)", location, remoteSpecSizeLimit)
+		return nil, fmt.Errorf("fetch spec: spec too large (limit %d bytes)", remoteSpecSizeLimit)
 	}
 	return data, nil
+}
+
+// statusText renders a status code with its canonical reason phrase, never the
+// server-supplied one, so a crafted reason phrase cannot inject text into an
+// error message.
+func statusText(code int) string {
+	if text := http.StatusText(code); text != "" {
+		return fmt.Sprintf("%d %s", code, text)
+	}
+	return strconv.Itoa(code)
 }
 
 // BuildResult is the outcome of BuildWith.

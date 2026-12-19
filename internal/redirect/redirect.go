@@ -2,14 +2,11 @@
 // HTTP client in the server. A redirect may not exceed the hop limit, change
 // the HTTP method, or leave the origin of the initial request, so tokens,
 // proxy identity headers and request bodies never reach a different host, port
-// or scheme. Error messages never mention a URL or host: they can surface in
-// tool results.
+// or scheme.
 package redirect
 
 import (
-	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -58,20 +55,4 @@ func effectivePort(u *url.URL) string {
 		return "443"
 	}
 	return ""
-}
-
-// Cause returns the underlying error of a transport failure with the
-// *url.Error and *net.OpError wrappers removed. Both wrap the request address
-// into their Error text, so the wrapped message can leak a host into a tool
-// result; the returned cause never carries one.
-func Cause(err error) error {
-	if urlErr, ok := errors.AsType[*url.Error](err); ok {
-		err = urlErr.Err
-	}
-	if opErr, ok := errors.AsType[*net.OpError](err); ok {
-		if opErr.Err != nil {
-			err = opErr.Err
-		}
-	}
-	return err
 }

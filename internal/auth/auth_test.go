@@ -6,9 +6,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -395,14 +398,69 @@ func TestErrorDescriptionNotInReturnedError(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error")
 	}
-	if strings.Contains(err.Error(), desc) {
-		t.Errorf("returned error contains error_description: %v", err)
-	}
-	if strings.Contains(err.Error(), "secret-trace") {
-		t.Errorf("returned error leaks trace: %v", err)
+	for _, leak := range []string{desc, "secret-trace", "tenant-guid-secret", "AADSTS70000"} {
+		if strings.Contains(err.Error(), leak) {
+			t.Errorf("returned error leaks %q: %v", leak, err)
+		}
+		if strings.Contains(out.String(), leak) {
+			t.Errorf("stderr leaks %q: %q", leak, out.String())
+		}
 	}
 	if !strings.Contains(err.Error(), "invalid_request") {
 		t.Errorf("returned error should keep error code: %v", err)
+	}
+}
+
+func TestDeviceCodeErrorDescriptionNotLeaked(t *testing.T) {
+	const desc = "AADSTS90002: trace-id=device-secret-trace tenant-guid-secret"
+	mux := http.NewServeMux()
+	mux.HandleFunc("/tenant/oauth2/v2.0/devicecode", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error":             "invalid_client tenant-secret-code",
+			"error_description": desc,
+		})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	out := &bytes.Buffer{}
+	_, err := newTestAuth(srv, nil, out).AccessToken(context.Background())
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	for _, leak := range []string{desc, "device-secret-trace", "tenant-guid-secret", "tenant-secret-code", "AADSTS90002"} {
+		if strings.Contains(err.Error(), leak) {
+			t.Errorf("returned error leaks %q: %v", leak, err)
+		}
+		if strings.Contains(out.String(), leak) {
+			t.Errorf("stderr leaks %q: %q", leak, out.String())
+		}
+	}
+	if !strings.Contains(err.Error(), "unrecognized OAuth error") {
+		t.Errorf("unsafe error code must be mapped to a generic message: %v", err)
+	}
+}
+
+func TestErrorCodeSanitized(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"invalid_grant", "invalid_grant"},
+		{"authorization_pending", "authorization_pending"},
+		{"slow_down", "slow_down"},
+		{"interaction_required", "interaction_required"},
+		{"", "no error code in response"},
+		{"invalid_client tenant-secret", "unrecognized OAuth error"},
+		{"https://evil.example.com/x", "unrecognized OAuth error"},
+		{"a\nb", "unrecognized OAuth error"},
+		{strings.Repeat("x", 65), "unrecognized OAuth error"},
+	}
+	for _, c := range cases {
+		if got := errorCode(c.in); got != c.want {
+			t.Errorf("errorCode(%q) = %q, want %q", c.in, got, c.want)
+		}
 	}
 }
 
@@ -577,5 +635,121 @@ func TestDeviceDeclined(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "authorization_declined") {
 		t.Errorf("error should carry error code: %v", err)
+	}
+}
+
+func TestPostFormRejectsCrossOriginRedirect(t *testing.T) {
+	var targetHits atomic.Int32
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srvB.Close()
+
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, srvB.URL+"/steal", http.StatusTemporaryRedirect)
+	}))
+	defer srvA.Close()
+
+	a := NewAuth(&AuthConfig{LoginBase: srvA.URL, TenantID: "tenant", Sleep: func(time.Duration) {}})
+	_, err := a.postForm(context.Background(), a.tokenEndpoint(),
+		url.Values{"refresh_token": {"TOKEN-SENTINEL"}, "grant_type": {"refresh_token"}}, &tokenResponse{})
+	if err == nil {
+		t.Fatal("cross-origin redirect must be rejected")
+	}
+	if !strings.Contains(err.Error(), "different origin") {
+		t.Errorf("error lacks the redirect rejection: %q", err)
+	}
+	for _, leak := range []string{srvA.URL, srvB.URL, "TOKEN-SENTINEL", "127.0.0.1"} {
+		if strings.Contains(err.Error(), leak) {
+			t.Errorf("error leaks %q: %q", leak, err)
+		}
+	}
+	if got := targetHits.Load(); got != 0 {
+		t.Fatalf("redirect target received %d request(s); the token form must never leave the origin", got)
+	}
+}
+
+func TestPostFormFollowsSameOriginRedirect(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/tenant/oauth2/v2.0/token" {
+			http.Redirect(w, r, "/tenant/oauth2/v2.0/final", http.StatusTemporaryRedirect)
+			return
+		}
+		if r.Method != http.MethodPost {
+			t.Errorf("redirected method = %s, want POST", r.Method)
+		}
+		body, _ := io.ReadAll(r.Body)
+		if !strings.Contains(string(body), "refresh_token=r1") {
+			t.Errorf("redirected body lost the form: %q", body)
+		}
+		_, _ = w.Write([]byte(`{"access_token":"ok","refresh_token":"r2","expires_in":3600}`))
+	}))
+	defer srv.Close()
+
+	a := NewAuth(&AuthConfig{LoginBase: srv.URL, TenantID: "tenant", Sleep: func(time.Duration) {}})
+	var tr tokenResponse
+	status, err := a.postForm(context.Background(), a.tokenEndpoint(),
+		url.Values{"refresh_token": {"r1"}}, &tr)
+	if err != nil {
+		t.Fatalf("same-origin redirect should succeed: %v", err)
+	}
+	if status != http.StatusOK {
+		t.Errorf("status = %d, want 200", status)
+	}
+	if tr.AccessToken != "ok" {
+		t.Errorf("token = %q, want ok", tr.AccessToken)
+	}
+}
+
+func TestNewAuthEnforcesRedirectPolicyOnSuppliedClient(t *testing.T) {
+	base := &http.Client{Timeout: 123 * time.Second}
+	a := NewAuth(&AuthConfig{HTTP: base})
+	if a.cfg.HTTP == nil {
+		t.Fatal("missing HTTP client")
+	}
+	if a.cfg.HTTP == base {
+		t.Fatal("NewAuth must clone the caller's client, not reuse it")
+	}
+	if a.cfg.HTTP.CheckRedirect == nil {
+		t.Fatal("the cloned client must carry the redirect policy")
+	}
+	if a.cfg.HTTP.Timeout != 123*time.Second {
+		t.Errorf("cloned Timeout = %v, want preserved 123s", a.cfg.HTTP.Timeout)
+	}
+	if base.CheckRedirect != nil {
+		t.Error("the caller's client CheckRedirect must not be mutated")
+	}
+}
+
+func TestNewAuthDefaultClientHasRedirectPolicy(t *testing.T) {
+	a := NewAuth(&AuthConfig{})
+	if a.cfg.HTTP == nil || a.cfg.HTTP.CheckRedirect == nil {
+		t.Fatal("default client must carry the redirect policy")
+	}
+	if a.cfg.HTTP.Timeout != 30*time.Second {
+		t.Errorf("default Timeout = %v, want 30s", a.cfg.HTTP.Timeout)
+	}
+}
+
+func TestAuthAnnounceDoesNotLeakStorePath(t *testing.T) {
+	dir := t.TempDir()
+	block := filepath.Join(dir, "notadir")
+	if err := os.WriteFile(block, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store := &FileStore{Path: filepath.Join(block, "token.json")}
+
+	out := &bytes.Buffer{}
+	a := NewAuth(&AuthConfig{Store: store, Out: out, Sleep: func(time.Duration) {}})
+	a.load()
+
+	if !strings.Contains(out.String(), "could not load token store") {
+		t.Errorf("announce lost context: %q", out.String())
+	}
+	for _, leak := range []string{dir, "notadir", "token.json"} {
+		if strings.Contains(out.String(), leak) {
+			t.Errorf("announce leaks %q: %q", leak, out.String())
+		}
 	}
 }

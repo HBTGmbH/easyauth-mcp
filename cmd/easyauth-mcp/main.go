@@ -106,7 +106,7 @@ func run(args []string, stderr io.Writer) int {
 			_, _ = fmt.Fprintf(stderr, "easyauth-mcp: authentication not configured: %v\n", err)
 			break
 		}
-		_, _ = fmt.Fprintf(stderr, "easyauth-mcp: serving %d tool(s) from %s\n", len(tools), s.BaseURL)
+		_, _ = fmt.Fprintf(stderr, "easyauth-mcp: serving %d tool(s)\n", len(tools))
 	}
 
 	// The stdio transport owns os.Stdin/os.Stdout; stdout must carry nothing

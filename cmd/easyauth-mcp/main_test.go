@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -117,6 +118,35 @@ func TestStdioListsAndCallsWithStaticAuth(t *testing.T) {
 	}
 	if gotPrincipal != "oid-1" {
 		t.Errorf("principal = %q", gotPrincipal)
+	}
+}
+
+func TestStdioSuccessLogHidesBaseURL(t *testing.T) {
+	bin := buildBinary(t)
+	cmd := exec.CommandContext(context.Background(), bin) //nolint:gosec // G204: bin is the test-built binary
+	cmd.Env = append(envScrubbed(),
+		"EASYAUTH_BASE_URL=https://secret.example.com",
+		"EASYAUTH_OPENAPI="+filepath.Join("..", "..", "testdata", "openapi-fixture.json"),
+		"EASYAUTH_AUTH_HEADER=Bearer test-token",
+	)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "v0"}, nil)
+	session, err := client.Connect(context.Background(), &mcp.CommandTransport{Command: cmd}, nil)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	// Closing the connection terminates the child, and the cmd.Wait inside it
+	// drains the stderr copy goroutine, so the buffer is complete and safe to read.
+	_ = session.Close()
+
+	out := stderr.String()
+	if !strings.Contains(out, "serving") {
+		t.Errorf("stderr lacks the serving line: %q", out)
+	}
+	if strings.Contains(out, "secret.example.com") || strings.Contains(out, "https://") {
+		t.Fatalf("stderr leaks the base URL/host: %q", out)
 	}
 }
 
@@ -503,6 +533,38 @@ func TestWriteMethodWarning(t *testing.T) {
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("warning %q lacks %q", got, want)
+		}
+	}
+}
+
+func TestBuildSessionReauthErrorHidesPath(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "occupied")
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, "child"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &settings{
+		TenantID:   "tenant",
+		ClientID:   "client",
+		Scope:      "scope",
+		TokenStore: target,
+		Reauth:     true,
+	}
+	var stderr bytes.Buffer
+	_, err := buildSession(s, &stderr)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !strings.Contains(err.Error(), "clearing token store") {
+		t.Errorf("error lacks context: %q", err)
+	}
+	for _, leak := range []string{dir, "occupied", "child", "token.json"} {
+		if strings.Contains(err.Error(), leak) {
+			t.Errorf("error leaks %q: %q", leak, err)
 		}
 	}
 }

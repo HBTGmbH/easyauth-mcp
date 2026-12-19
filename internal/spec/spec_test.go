@@ -3,6 +3,7 @@ package spec
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -520,6 +521,144 @@ func TestLoadRemoteRejectsCrossOriginRedirect(t *testing.T) {
 	targetHost := strings.TrimPrefix(target.URL, "http://")
 	if strings.Contains(err.Error(), target.URL) || strings.Contains(err.Error(), targetHost) {
 		t.Fatalf("load error leaks redirect target host/URL: %q", err)
+	}
+}
+
+func TestLoadRemoteErrorHidesLocation(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	_, err := Load(context.Background(), server.URL)
+	if err == nil {
+		t.Fatal("expected error for non-2xx response")
+	}
+	if !strings.Contains(err.Error(), "unexpected status") {
+		t.Errorf("error lacks the status context: %q", err)
+	}
+	host := strings.TrimPrefix(server.URL, "http://")
+	if strings.Contains(err.Error(), server.URL) || strings.Contains(err.Error(), host) {
+		t.Fatalf("load error leaks URL/host: %q", err)
+	}
+}
+
+func TestLoadRemoteTransportErrorHidesLocation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	srvURL := srv.URL
+	srv.Close()
+
+	_, err := Load(context.Background(), srvURL)
+	if err == nil {
+		t.Fatal("expected a transport error")
+	}
+	if err.Error() == "" {
+		t.Fatal("expected an error message")
+	}
+	host := strings.TrimPrefix(srvURL, "http://")
+	if strings.Contains(err.Error(), srvURL) || strings.Contains(err.Error(), host) {
+		t.Fatalf("load error leaks URL/host: %q", err)
+	}
+}
+
+func TestLoadRemoteRequestErrorHidesLocation(t *testing.T) {
+	_, err := loadRemote(context.Background(), "http://secret.example.com:bad/x", nil)
+	if err == nil {
+		t.Fatal("expected a request construction error")
+	}
+	if !strings.Contains(err.Error(), "fetch spec") {
+		t.Errorf("error lacks the fetch spec context: %q", err)
+	}
+	if strings.Contains(err.Error(), "secret.example.com") || strings.Contains(err.Error(), "http://") {
+		t.Fatalf("load error leaks URL/host: %q", err)
+	}
+}
+
+func TestLoadRemoteUnauthorizedHidesLocation(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer server.Close()
+
+	_, err := Load(context.Background(), server.URL)
+	var unauthorized *ErrUnauthorized
+	if !errors.As(err, &unauthorized) {
+		t.Fatalf("expected ErrUnauthorized, got %T: %v", err, err)
+	}
+	host := strings.TrimPrefix(server.URL, "http://")
+	if strings.Contains(err.Error(), server.URL) || strings.Contains(err.Error(), host) {
+		t.Fatalf("ErrUnauthorized leaks URL/host: %q", err)
+	}
+}
+
+func TestErrUnauthorizedHidesLocation(t *testing.T) {
+	e := &ErrUnauthorized{Status: "403 Forbidden"}
+	msg := e.Error()
+	if !strings.Contains(msg, "403 Forbidden") {
+		t.Errorf("message loses the status: %q", msg)
+	}
+	if strings.Contains(msg, "secret.example.com") || strings.Contains(msg, "http://") {
+		t.Fatalf("message leaks URL/host: %q", msg)
+	}
+}
+
+func TestLoadRemoteSanitizesStatusReason(t *testing.T) {
+	tests := []struct {
+		name         string
+		statusLine   string
+		want         string
+		unauthorized bool
+	}{
+		{"unauthorized", "401 tenant-sentinel", "401 Unauthorized", true},
+		{"server error", "500 tenant-sentinel", "500 Internal Server Error", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hj, ok := w.(http.Hijacker)
+				if !ok {
+					t.Errorf("response writer does not support hijacking")
+					return
+				}
+				conn, buf, _ := hj.Hijack()
+				_, _ = buf.WriteString("HTTP/1.1 " + tc.statusLine + "\r\nContent-Length: 0\r\n\r\n")
+				_ = buf.Flush()
+				_ = conn.Close()
+			}))
+			defer srv.Close()
+
+			_, err := Load(context.Background(), srv.URL)
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error %q lacks canonical status %q", err, tc.want)
+			}
+			if strings.Contains(err.Error(), "tenant-sentinel") {
+				t.Errorf("error leaks the reason phrase: %q", err)
+			}
+			var unauthorized *ErrUnauthorized
+			if got := errors.As(err, &unauthorized); got != tc.unauthorized {
+				t.Errorf("errors.As(ErrUnauthorized) = %v, want %v", got, tc.unauthorized)
+			}
+		})
+	}
+}
+
+func TestLoadLocalFileErrorHidesPath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "secret-spec.json")
+	_, err := Load(context.Background(), path)
+	if err == nil {
+		t.Fatal("expected error for a missing file")
+	}
+	if !strings.Contains(err.Error(), "read spec file") {
+		t.Errorf("error lacks the read spec file context: %q", err)
+	}
+	if strings.Contains(err.Error(), path) || strings.Contains(err.Error(), "secret-spec.json") {
+		t.Fatalf("error leaks the file path: %q", err)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("error no longer wraps the not-exist cause: %q", err)
 	}
 }
 

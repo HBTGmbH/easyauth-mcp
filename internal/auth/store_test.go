@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -146,5 +147,99 @@ func TestFileStoreLoadDecodesOID(t *testing.T) {
 	}
 	if tok.OID != "oid-x" || tok.MailNickname != "mx" {
 		t.Errorf("claims = %q, %q", tok.OID, tok.MailNickname)
+	}
+}
+
+func TestFileStoreLoadErrorHidesPath(t *testing.T) {
+	dir := t.TempDir()
+	block := filepath.Join(dir, "notadir")
+	if err := os.WriteFile(block, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store := &FileStore{Path: filepath.Join(block, "token.json")}
+
+	_, err := store.Load()
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !strings.Contains(err.Error(), "reading token store") {
+		t.Errorf("error lacks context: %q", err)
+	}
+	for _, leak := range []string{dir, "notadir", "token.json"} {
+		if strings.Contains(err.Error(), leak) {
+			t.Errorf("error leaks %q: %q", leak, err)
+		}
+	}
+}
+
+func TestFileStoreSaveDirectoryErrorHidesPath(t *testing.T) {
+	dir := t.TempDir()
+	block := filepath.Join(dir, "notadir")
+	if err := os.WriteFile(block, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store := &FileStore{Path: filepath.Join(block, "sub", "token.json")}
+
+	err := store.Save(&Token{AccessToken: "x"})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !strings.Contains(err.Error(), "creating token store directory") {
+		t.Errorf("error lacks context: %q", err)
+	}
+	for _, leak := range []string{dir, "notadir", "sub", "token.json"} {
+		if strings.Contains(err.Error(), leak) {
+			t.Errorf("error leaks %q: %q", leak, err)
+		}
+	}
+}
+
+func TestFileStoreSaveRenameErrorHidesPath(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "occupied")
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, "child"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store := &FileStore{Path: target}
+
+	err := store.Save(&Token{AccessToken: "x"})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !strings.Contains(err.Error(), "replacing token store") {
+		t.Errorf("error lacks context: %q", err)
+	}
+	for _, leak := range []string{dir, "occupied", "child", ".token-"} {
+		if strings.Contains(err.Error(), leak) {
+			t.Errorf("error leaks %q: %q", leak, err)
+		}
+	}
+}
+
+func TestFileStoreDeleteErrorHidesPath(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "occupied")
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, "child"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store := &FileStore{Path: target}
+
+	err := store.Delete()
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !strings.Contains(err.Error(), "removing token store") {
+		t.Errorf("error lacks context: %q", err)
+	}
+	for _, leak := range []string{dir, "occupied", "child"} {
+		if strings.Contains(err.Error(), leak) {
+			t.Errorf("error leaks %q: %q", leak, err)
+		}
 	}
 }

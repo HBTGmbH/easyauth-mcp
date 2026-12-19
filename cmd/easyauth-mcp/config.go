@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/HBTGmbH/easyauth-mcp/internal/auth"
+	"github.com/HBTGmbH/easyauth-mcp/internal/safeerr"
 )
 
 const defaultLoginBase = auth.DefaultLoginBase
@@ -198,13 +199,13 @@ func checkHTTPS(urls ...string) error {
 		}
 		u, err := url.Parse(raw)
 		if err != nil {
-			return fmt.Errorf("invalid URL %q: %w", raw, err)
+			return fmt.Errorf("invalid URL: %w", safeerr.Cause(err))
 		}
 		host := strings.ToLower(u.Hostname())
 		if u.Scheme == "https" || host == "localhost" || host == "127.0.0.1" || host == "::1" {
 			continue
 		}
-		return fmt.Errorf("insecure URL %q: HTTPS is required (only localhost may use HTTP)", raw)
+		return errors.New("insecure URL: HTTPS is required (only localhost may use HTTP)")
 	}
 	return nil
 }
