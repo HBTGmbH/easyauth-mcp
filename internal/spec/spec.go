@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/HBTGmbH/easyauth-mcp/internal/redirect"
+
 	"github.com/getkin/kin-openapi/openapi3"
 )
 
@@ -156,7 +158,7 @@ func loadFile(path string) ([]byte, error) {
 }
 
 func loadRemote(ctx context.Context, location string, header http.Header) ([]byte, error) {
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := &http.Client{Timeout: 30 * time.Second, CheckRedirect: redirect.CheckRedirect}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, location, http.NoBody)
 	if err != nil {
 		return nil, fmt.Errorf("fetch spec %q: %w", location, err)
@@ -169,7 +171,7 @@ func loadRemote(ctx context.Context, location string, header http.Header) ([]byt
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("fetch spec %q: %w", location, err)
+		return nil, fmt.Errorf("fetch spec %q: %w", location, redirect.Cause(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 

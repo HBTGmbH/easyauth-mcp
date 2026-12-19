@@ -759,16 +759,15 @@ func TestCallRedirectChangingMethodIsError(t *testing.T) {
 
 func TestCallRedirectKeepingMethodKeepsBody(t *testing.T) {
 	var gotMethod, gotBody string
-	final := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/x" {
+			http.Redirect(w, r, "/target", http.StatusTemporaryRedirect)
+			return
+		}
 		gotMethod = r.Method
 		b, _ := io.ReadAll(r.Body)
 		gotBody = string(b)
 		_, _ = w.Write([]byte(`{}`))
-	}))
-	defer final.Close()
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, final.URL+"/target", http.StatusTemporaryRedirect)
 	}))
 	defer srv.Close()
 
@@ -789,6 +788,48 @@ func TestCallRedirectKeepingMethodKeepsBody(t *testing.T) {
 	}
 	if !strings.Contains(gotBody, `"date":"2025-09-09"`) {
 		t.Fatalf("body after 307 = %q", gotBody)
+	}
+}
+
+func TestCallRedirectCrossOriginRejected(t *testing.T) {
+	var targetCalls atomic.Int32
+	var leakedAuth string
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetCalls.Add(1)
+		leakedAuth = r.Header.Get("Authorization")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer target.Close()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/target", http.StatusTemporaryRedirect)
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, tokenFunc(auth.Token{AccessToken: "tok", OID: "oid-1"}))
+	tool := spec.Tool{
+		Method:      http.MethodPost,
+		Path:        "/api/x",
+		InputSchema: schema("date"),
+		ParamIn:     map[string]string{"date": "body"},
+	}
+
+	res := c.Call(context.Background(), &tool, map[string]any{"date": "2025-09-09"})
+	if !res.IsError {
+		t.Fatal("cross-origin redirect must be rejected")
+	}
+	if !strings.Contains(res.ErrorMessage, "different origin") {
+		t.Fatalf("ErrorMessage = %q", res.ErrorMessage)
+	}
+	targetHost := strings.TrimPrefix(target.URL, "http://")
+	if strings.Contains(res.ErrorMessage, targetHost) || strings.Contains(res.ErrorMessage, target.URL) {
+		t.Fatalf("ErrorMessage leaks host/URL: %q", res.ErrorMessage)
+	}
+	if targetCalls.Load() != 0 {
+		t.Fatalf("target server calls = %d, want 0", targetCalls.Load())
+	}
+	if leakedAuth != "" {
+		t.Fatalf("Authorization leaked to target: %q", leakedAuth)
 	}
 }
 

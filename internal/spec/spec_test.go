@@ -502,6 +502,27 @@ func TestLoadRemoteError(t *testing.T) {
 	}
 }
 
+func TestLoadRemoteRejectsCrossOriginRedirect(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("redirect target must not be reached")
+	}))
+	defer target.Close()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/spec", http.StatusFound)
+	}))
+	defer server.Close()
+
+	_, err := Load(context.Background(), server.URL)
+	if err == nil {
+		t.Fatal("cross-origin redirect during spec load must be rejected")
+	}
+	targetHost := strings.TrimPrefix(target.URL, "http://")
+	if strings.Contains(err.Error(), target.URL) || strings.Contains(err.Error(), targetHost) {
+		t.Fatalf("load error leaks redirect target host/URL: %q", err)
+	}
+}
+
 func TestParamIn(t *testing.T) {
 	tools := buildTools(t, defaultFilterPtr())
 
