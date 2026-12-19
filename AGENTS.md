@@ -84,6 +84,11 @@ Before finishing: `make fmt && make check && make lint`.
 - `internal/api` - generic HTTP executor: path/query/header/body routing via
   `ParamIn`, expansion of the free-form `extraQuery` object, 401 retry, body
   limit, error classification, and method-preserving redirect handling.
+- `internal/redirect` - shared outbound redirect policy: same-origin only and
+  method-preserving.
+- `internal/safeerr` - strips location-carrying error wrappers (URLs, addresses,
+  DNS/TLS details, filesystem paths) from errors shown in logs and tool results
+  while keeping `errors.Is`/`As` classification.
 
 ## Important facts
 
