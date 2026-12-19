@@ -3,7 +3,7 @@ module github.com/HBTGmbH/easyauth-mcp
 go 1.27.3
 
 require (
-	github.com/getkin/kin-openapi v0.153.0
+	github.com/getkin/kin-openapi v0.154.0
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 )
 
